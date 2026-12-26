@@ -34,7 +34,6 @@ SELECT * FROM sales_dim_customer;    -- (1,Ann), (2,Bob)
 | `bench/bench.sh` | Benchmark queries, index part and delete part |
 | `bench/insert_bench.sh` | Insert benchmark: plain table against the insert modes `row` and `cache` |
 | `attic/star_am_with_staging_mode.c` | `star_am.c` of 2026-12-26 before the insert mode `staging` was removed. Not built. |
-| `deploy.sh`, `.rsyncignore` | Copy the project from the Mac to the server with rsync |
 
 ## How it works
 
