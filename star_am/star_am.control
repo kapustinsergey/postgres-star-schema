@@ -1,0 +1,4 @@
+comment = 'Sample table access method that stores each table as a star schema'
+default_version = '1.0'
+module_pathname = '$libdir/star_am'
+relocatable = false
