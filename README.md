@@ -26,12 +26,13 @@ SELECT * FROM sales_dim_customer;    -- (1,Ann), (2,Bob)
 
 | File | Content |
 |---|---|
-| `star_am/star_am.c` | The engine: handler, insert, scan, custom scan `StarScan`, delete, planner callbacks |
+| `star_am/star_am.c` | The engine: handler, insert, scan, custom scans `StarScan` and `StarValues`, delete, planner callbacks |
 | `star_am/star_am--1.0.sql` | Extension script: access method, event trigger that creates the side tables, TRUNCATE trigger |
 | `star_am/star_am.control` | Extension control file (`relocatable = false`) |
-| `star_am/Makefile` | PGXS build |
+| `star_am/Makefile` | PGXS build. It sets `-falign-functions=64`: without it the scan speed changed by up to 13% when code was added in another place of the file. |
 | `bench/load.sql` | Benchmark data: 5,000,000 rows in a plain table and a star table |
-| `bench/bench.sh` | Benchmark queries, index part and delete part |
+| `bench/load_long.sql` | The same rows with long dimension values (44, 86 and 138 bytes): tables `plain_long`, `star_long` |
+| `bench/bench.sh` | Benchmark queries, index part (both tables) and delete part. `LONG=1 bash bench.sh ...` uses the tables of `load_long.sql`. |
 | `bench/insert_bench.sh` | Insert benchmark: plain table against the insert modes `row` and `cache` |
 | `attic/star_am_with_staging_mode.c` | `star_am.c` of 2026-12-26 before the insert mode `staging` was removed. Not built. |
 
@@ -88,7 +89,9 @@ A NULL dimension value gives a NULL id in the fact row and no dimension row, in 
 4. The hash table empties on rollback (also to a savepoint) and on `TRUNCATE`. The session
    locks each dimension table once in a transaction, so a `TRUNCATE` of another session
    waits for the transaction.
-5. A fact table with an index gets the mode `row`: a direct write does not maintain an index.
+5. The engine adds each fact row to the indexes of the fact table itself (see "Indexes").
+   A fact table with an index that needs the executor gets the mode `row`: an index on an
+   expression, a partial index, an exclusion constraint, a deferrable unique constraint.
 
 A third mode, `staging` (temporary table, then set-based SQL), was removed on 2026-12-26:
 it was slower than `cache` in each measured case (see the insert benchmark). Its source is
@@ -119,12 +122,82 @@ the dimension filter: conditions on a measure, on 2 columns, with a volatile fun
 a subquery, and conditions that row level security does not permit to run first.
 
 There is no SQL join and no join node in the plan. The scan supports parallel workers.
-The planner gets the row estimate of the fact table. Each query reads all fact rows: a
-filter saves the work for each row, not the read of the fact table.
+The planner gets the row estimate of the fact table. Without an index on the fact table
+each query reads all fact rows: a filter saves the work for each row, not the read of the
+fact table.
 
 `SET star_am.custom_scan = off` gives the plain sequential scan of the access method. It
 builds all columns of each row and evaluates `WHERE` on the built row. `COPY table TO`
 always uses it.
+
+### GROUP BY on dimension ids
+
+Two rows have the same value in a dimension column if and only if their fact rows have the
+same id. So `GROUP BY` on a dimension column groups by the id, a number, and reads each
+value one time for a group, not one time for a row (hook `create_upper_paths_hook`):
+
+```
+Custom Scan (StarValues)              for each group: id -> value
+  Dimension Values: customer
+  ->  HashAggregate                   groups on the id
+        Group Key: ((customer)::bigint)
+        ->  Custom Scan (StarScan) on star
+              Dimension Ids: customer     returns the id, no lookup of the value
+```
+
+With parallel workers: `StarValues` above `Finalize HashAggregate`, `Gather`,
+`Partial HashAggregate`, `Parallel Custom Scan (StarScan)`.
+`((customer)::bigint)` in `EXPLAIN` is the name of the id in the plan. It is not a cast
+that runs.
+
+A `GROUP BY` column is grouped by id if all of these are true:
+
+- The query reads one star table: no join at the level of the `GROUP BY`.
+- The column is a dimension column alone: `GROUP BY customer`, not `GROUP BY upper(customer)`.
+- `GROUP BY` compares the column as the unique index on `value` of the dimension table
+  does. Each usual collation is fine. A nondeterministic collation that is not the
+  collation of the dimension table is not.
+- The query reads the column in no other place above the scan: not in an aggregate
+  (`max(customer)`), not in another output expression. `WHERE` on the column is fine.
+- PostgreSQL can aggregate with a hash: no `GROUPING SETS`/`ROLLUP`, no aggregate with
+  `DISTINCT` or `ORDER BY`.
+- The query reads no system column and no whole row of the table.
+
+Other `GROUP BY` columns (measures, expressions) stay as they are in the same query.
+`SELECT DISTINCT` is not grouped by id. The planner selects the plan by cost: for a query
+that groups a few hundred rows it can keep a sort plan on the values.
+
+`SET star_am.group_by_id = off` switches this off.
+
+### Indexes
+
+`CREATE INDEX` on the star table itself is not supported. Create a B-tree index on the fact
+table, with the id column of a dimension as the first column:
+
+```sql
+CREATE INDEX ON sales_fact (customer_id);
+```
+
+`StarScan` can use it for a dimension filter of the form `column = value` or
+`column IN (values)` (also `= ANY (array)` and a parameter of a prepared statement):
+
+1. It finds the ids of the values in the dimension table: one search in the unique index on
+   `value` for each value. If the condition has another collation or type than that index,
+   it reads the full dimension table and evaluates the condition for each value.
+2. For each id it reads the fact rows through the index of the fact table.
+
+`EXPLAIN` shows the line `Fact Index: <index name>`. The planner selects this path by cost.
+The row estimate is: each value of the dimension has the same number of fact rows. So a
+filter on a dimension with few values (2% of the rows) keeps the full scan. The path does
+not run with parallel workers. `DELETE ... WHERE customer = 'x'` uses it too.
+
+Not used by `StarScan`: an index for a range (`<`, `LIKE`), for a condition on a measure,
+for a join condition (`star.customer = other.customer`), for `ORDER BY`; a partial index;
+an index that is not a B-tree.
+
+Insert in the mode `cache` adds each row to the indexes of the fact table, with the unique
+check of a unique index. `CREATE INDEX` and `DROP INDEX` on the fact table make PostgreSQL
+plan saved statements again.
 
 ### DELETE
 
@@ -144,13 +217,18 @@ A star row has the same row pointer (TID) as its fact row. DELETE removes that f
   `star_am does not support UPDATE, MERGE and row locks`.
   Decision of 2026-12-26: UPDATE is not implemented. The owner thinks about an
   insert-only direction, as in ClickHouse.
-- `CREATE INDEX` on a star table reports `only heap AM is supported`.
+- `CREATE INDEX` on a star table reports `only heap AM is supported`. Create the index on
+  the fact table: see "Indexes".
 - `ALTER TABLE` on a star table is not supported. The side tables do not follow the change.
 - A dimension value must fit in an index row (the unique index on `value`).
   A 320,000-character value that does not compress fails with
   `index row requires 320016 bytes, maximum size is 8191`. Make such a column a measure.
 - A dimension column name can have at most 60 bytes.
-- Only sequential scans. No index scan and no bitmap scan on the star table.
+- An index of the fact table serves only `=` and `IN (list of values)` on a dimension
+  column. No index scan for a range, a measure, a join condition, `IN (subquery)` or
+  `ORDER BY`, and no bitmap scan.
+- An index on the fact table is lost in the tested dump way (dump without the side tables).
+  Create it again after the restore.
 - Insert in the mode `row` is slow: see the insert benchmark.
 - Mode `cache`: the fact row is written without foreign key checks. A user who deletes
   rows directly from a dimension table can leave fact rows without a dimension row.
@@ -200,6 +278,7 @@ What stays wrong with this way:
   column a dimension. If all star tables of the database have the same list:
   `ALTER DATABASE newdb SET star_am.dimensions = '...'` before the restore and `RESET` after.
 - The dimension ids are new numbers.
+- The dump has no index that the owner created on a fact table.
 
 ## Build and test in Docker
 
@@ -242,6 +321,27 @@ After a change in `star_am--1.0.sql`: `DROP EXTENSION star_am CASCADE;` and
 - A reader does not see rows of an open transaction.
 - Server log: no crash.
 
+Indexes on the fact table (200,000 rows and a copy in a plain table; all results equal to
+the plain table and to `star_am.custom_scan = off`):
+
+- Rows from `INSERT ... SELECT`, single-row `INSERT`, `COPY` and a rolled back insert: each
+  index has all rows (`bt_index_check` with the heap check of `amcheck`, and counts through
+  the index).
+- 12 filters: `=` with the column on the left and on the right, `IN` with a repeated value,
+  NULL and a value that no row has, `= NULL`, an empty array, a date dimension, `= ANY`,
+  another collation, a second filter on another dimension, `IN (subquery)`, `current_date`.
+- Plans: `=` and `IN` use the index; a 20% filter, `>` and `OR` do not.
+- Rescan (subplan, nested loop), cursor, `LIMIT`, `DELETE` through the index.
+- Prepared statement with a generic plan: value, NULL, array; `DROP INDEX` and `CREATE INDEX`
+  between two executions.
+- Unique index on the fact table: a duplicate fails in a single-row and in a bulk insert;
+  two sessions with the same key (the second waits, then fails; after a rollback of the
+  first it succeeds).
+- A partial index on the fact table: the insert works (mode `row`).
+- A user who does not own the table inserts, reads through the index and deletes.
+- 3 bulk loads at the same time with a reader on the index; `CREATE INDEX CONCURRENTLY`
+  during a load: no row missing in the index.
+
 Insert modes (the modes gave the same output for each case; run again for `row` and `cache`
 after the removal of `staging`):
 
@@ -252,7 +352,7 @@ after the removal of `staging`):
   insert + select + delete in one transaction, COPY in batches, COPY row by row (table with a
   BEFORE INSERT trigger), data-modifying CTE, EXPLAIN ANALYZE, prepared statement, insert in a
   function called for each row of a query, numeric dimension (`1.0` and `1.00`: 1 dimension
-  row), large values, 250,000 different values, fact table with an index, no fact row without
+  row), large values, 250,000 different values, no fact row without
   a dimension row, no duplicate in a dimension table.
 - Two sessions: the same new value at the same time (1 dimension row); TRUNCATE by another
   session between two inserts of a session with a filled cache (no wrong id); TRUNCATE by
@@ -321,39 +421,85 @@ and `amount numeric(12,2)`. The plain table is a heap table with the same 5 colu
 ### Queries
 
 Median of 5 runs, in milliseconds. Both tables gave the same result for each query.
-Run of 2026-12-26 with `StarScan` (final code). The column "Star before" is the same script
-on the same day with the scan before the change.
+Run of 2026-12-26 with `StarScan` and `GROUP BY` on dimension ids (final code), no index.
+The column "Star before" is the same script on the same day with the scan before `StarScan`.
 
 Without parallel workers (`max_parallel_workers_per_gather = 0`):
 
 | Query | Plain | Star | Star against plain | Star before |
 |---|---|---|---|---|
-| `count(*)`, `sum(amount)` over all rows | 812 | 922 | 1.14 times slower | 8,860 |
-| `sum(quantity)` over all rows | 513 | 625 | 1.22 times slower | 8,644 |
-| Group by `region` (50 values) | 1,461 | 1,558 | 1.07 times slower | 10,135 |
-| Group by `product` (1,000 values) | 1,471 | 1,696 | 1.15 times slower | 10,695 |
-| Group by `customer` (100,000 values) | 3,228 | 4,062 | 1.26 times slower | 12,528 |
-| Group by `region`, `product` | 1,738 | 2,010 | 1.16 times slower | 10,896 |
-| Filter on one `region` (2% of the rows) | 444 | 407 | 1.09 times faster | 8,835 |
-| Filter on one `customer` (50 rows) | 491 | 378 | 1.30 times faster | 8,732 |
-| First row (`LIMIT 1`) | 0.7 | 1.5 | 2.1 times slower | 1.4 |
+| `count(*)`, `sum(amount)` over all rows | 811 | 879 | 1.08 times slower | 8,860 |
+| `sum(quantity)` over all rows | 513 | 602 | 1.17 times slower | 8,644 |
+| Group by `region` (50 values) | 1,459 | 1,245 | 1.17 times faster | 10,135 |
+| Group by `product` (1,000 values) | 1,471 | 1,338 | 1.10 times faster | 10,695 |
+| Group by `customer` (100,000 values) | 3,235 | 2,764 | 1.17 times faster | 12,528 |
+| Group by `region`, `product` | 1,742 | 1,461 | 1.19 times faster | 10,896 |
+| Filter on one `region` (2% of the rows) | 447 | 402 | 1.11 times faster | 8,835 |
+| Filter on one `customer` (50 rows) | 494 | 377 | 1.31 times faster | 8,732 |
+| First row (`LIMIT 1`) | 0.7 | 1.6 | 2.1 times slower | 1.4 |
 
 With parallel workers (2 workers planned for both tables):
 
 | Query | Plain | Star | Star against plain | Star before |
 |---|---|---|---|---|
-| `count(*)`, `sum(amount)` over all rows | 243 | 307 | 1.26 times slower | 1,690 |
-| `sum(quantity)` over all rows | 166 | 213 | 1.29 times slower | 1,526 |
-| Group by `region` (50 values) | 486 | 534 | 1.10 times slower | 1,911 |
-| Group by `product` (1,000 values) | 490 | 589 | 1.20 times slower | 2,061 |
-| Group by `customer` (100,000 values) | 1,864 | 2,119 | 1.14 times slower | 3,489 |
-| Group by `region`, `product` | 672 | 758 | 1.13 times slower | 2,284 |
-| Filter on one `region` (2% of the rows) | 154 | 142 | 1.08 times faster | 1,624 |
-| Filter on one `customer` (50 rows) | 161 | 147 | 1.09 times faster | 1,569 |
+| `count(*)`, `sum(amount)` over all rows | 244 | 294 | 1.21 times slower | 1,690 |
+| `sum(quantity)` over all rows | 164 | 209 | 1.27 times slower | 1,526 |
+| Group by `region` (50 values) | 482 | 434 | 1.11 times faster | 1,911 |
+| Group by `product` (1,000 values) | 493 | 469 | 1.05 times faster | 2,061 |
+| Group by `customer` (100,000 values) | 1,877 | 1,320 | 1.42 times faster | 3,489 |
+| Group by `region`, `product` | 676 | 548 | 1.23 times faster | 2,284 |
+| Filter on one `region` (2% of the rows) | 154 | 140 | 1.10 times faster | 1,624 |
+| Filter on one `customer` (50 rows) | 163 | 149 | 1.09 times faster | 1,569 |
 | First row (`LIMIT 1`) | 0.7 | 1.5 | 2.1 times slower | 1.4 |
 
-Plain table with an index on `customer` (build 14.5 s, 36 MB, earlier run): the filter on
-one customer takes 1.7 ms. The star table cannot have an index.
+With an index on the customer (`bench.sh index`: `plain (customer)` and
+`star_fact (customer_id)`), no parallel workers needed:
+
+| | Plain | Star |
+|---|---|---|
+| Index build | 13.9 s | 1.8 s |
+| Index size | 36 MB | 34 MB |
+| Filter on one `customer` (50 rows) | 1.3 ms | 1.9 ms |
+| `customer IN (10 values)` (500 rows) | 2.4 ms | 3.0 ms |
+| Filter on one `region` (2% of the rows; no index used) | 155 ms | 141 ms |
+
+### Long dimension values
+
+Same day, same 5,000,000 rows, but each dimension value is long (`bench/load_long.sql`):
+`region` 44 bytes, `product` 86 bytes, `customer` 138 bytes. Tables `plain_long` and
+`star_long`. Run: `LONG=1 bash bench.sh queries`, `LONG=1 bash bench.sh index`.
+
+| Item | Plain table | Star table |
+|---|---|---|
+| Load 5,000,000 rows (`INSERT ... SELECT`, star in the mode `cache`) | 81.3 s | 32.3 s (2.5 times faster) |
+| Size on disk | 1,563 MB | 367 MB (4.3 times smaller; fact 326 MB, dimensions with indexes 41 MB) |
+
+Queries, median of 5 runs, in milliseconds, no index:
+
+| Query | Plain | Star | Star against plain | Plain, parallel | Star, parallel | Star against plain |
+|---|---|---|---|---|---|---|
+| `count(*)`, `sum(amount)` over all rows | 1,286 | 881 | 1.46 times faster | 550 | 296 | 1.86 times faster |
+| `sum(quantity)` over all rows | 1,016 | 598 | 1.70 times faster | 462 | 208 | 2.22 times faster |
+| Group by `region` (50 values) | 2,073 | 1,282 | 1.62 times faster | 825 | 435 | 1.90 times faster |
+| Group by `product` (1,000 values) | 2,209 | 1,350 | 1.64 times faster | 882 | 469 | 1.88 times faster |
+| Group by `customer` (100,000 values) | 4,669 | 2,774 | 1.68 times faster | 2,674 | 1,362 | 1.96 times faster |
+| Group by `region`, `product` | 2,585 | 1,457 | 1.77 times faster | 1,124 | 550 | 2.04 times faster |
+| Filter on one `region` (2% of the rows) | 888 | 393 | 2.26 times faster | 405 | 141 | 2.87 times faster |
+| Filter on one `customer` (50 rows) | 976 | 376 | 2.60 times faster | 434 | 153 | 2.84 times faster |
+| First row (`LIMIT 1`) | 0.7 | 1.5 | 2.1 times slower | 0.7 | 1.5 | 2.1 times slower |
+
+With an index on the customer:
+
+| | Plain | Star |
+|---|---|---|
+| Index build | 15.9 s | 1.7 s |
+| Index size | 50 MB | 34 MB |
+| Filter on one `customer` (50 rows) | 1.4 ms | 2.2 ms |
+| `customer IN (10 values)` (500 rows) | 3.6 ms | 4.9 ms |
+| Filter on one `region` (2% of the rows; no index used) | 317 ms | 136 ms |
+
+The star table times are the same as with short values: the fact table has the same size.
+The plain table gets 4 times larger and each query on it gets slower.
 
 ### Why select was slow, and what each change gave
 
@@ -371,8 +517,9 @@ Serial `count(*)`, `sum(amount)` over all rows, same day:
 - Reading only the used columns halved the rest.
 - Filter on one `customer`: 1,461 ms with the new cache only, 940 ms with `StarScan` and a
   filter result for each id in the hash table, 378 ms with the bit map of refused ids.
-- What stays: the star table reads all fact rows for each query, and a query that uses a
-  dimension of many values pays 1 hash lookup for each row (group by `customer`).
+- What stays: the star table reads all fact rows for each query, and a query that needs
+  the value of a dimension of many values for each row pays 1 hash lookup for each row.
+  `GROUP BY` on a dimension column does not: see "GROUP BY on dimension ids".
 
 ### Why insert is slow in the mode `row`
 
@@ -430,6 +577,20 @@ What the numbers show:
   value (2 SQL statements for each new value).
 - The plain table number of the case "all values exist" (96,781) is lower than in the other
   cases. The cause is not known; it is 1 run.
+
+Table with an index on the customer (`insert_bench.sh index`; plain: `b (customer)`,
+star: `b_fact (customer_id)`), rows for each second:
+
+| Case | Plain | `row` | `cache` |
+|---|---|---|---|
+| `INSERT ... SELECT`, 5,000,000 rows, empty table | 104,944 (47.6 s) | not run | 172,178 (29.0 s) |
+| `COPY`, 5,000,000 rows, empty table | 115,707 (43.2 s) | not run | 189,397 (26.4 s) |
+| `INSERT ... SELECT`, 200,000 rows, empty table | not run | 6,348 | not run |
+| `INSERT` of 1,000 rows for each statement, all values exist | 85,115 | not run | 149,986 |
+| `INSERT` of 1 row for each statement, 1 session | 1,153 | not run | 1,116 |
+
+The index of the star table has 8-byte numbers in rising order of first use; the index of
+the plain table has text values.
 
 Several sessions that load in bulk at the same time: see the functional tests.
 

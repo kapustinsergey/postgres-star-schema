@@ -4,7 +4,7 @@
 #
 # Run it in the container, after load.sql made the table "src":
 #   bash /build/bench/insert_bench.sh [part ...]
-# Parts: setup bulk copy repeat single batch distinct
+# Parts: setup bulk copy repeat single batch distinct index
 # No part: all parts.
 #
 # Each case fills a new table "b" and drops it at the end. The tables "plain"
@@ -149,7 +149,44 @@ part_distinct() {
     done
 }
 
-parts=${*:-setup bulk copy repeat single batch distinct}
+# Inserts into a table that has an index on customer. The index of the star
+# table is an index on the id column of its fact table.
+index_of() {
+    if [ "$1" = plain ]; then
+        echo "CREATE INDEX ON b (customer);"
+    else
+        echo "CREATE INDEX ON b_fact (customer_id);"
+    fi
+}
+
+part_index() {
+    echo "== index: INSERT ... SELECT, 5,000,000 rows, empty table with an index on customer"
+    for kind in plain cache; do
+        ms=$(timed "$(mode_of $kind)" "$(new_table $kind) $(index_of $kind)" "INSERT INTO b SELECT * FROM src;")
+        report "index bulk 5,000,000" $kind "$ms" 5000000
+        check
+    done
+    echo "== index: COPY FROM file, 5,000,000 rows, empty table with an index on customer"
+    for kind in plain cache; do
+        ms=$(timed "$(mode_of $kind)" "$(new_table $kind) $(index_of $kind)" "COPY b FROM '/tmp/src.copy';")
+        report "index copy 5,000,000" $kind "$ms" 5000000
+    done
+    echo "== index: INSERT ... SELECT, 200,000 rows, with the mode row"
+    ms=$(timed row "$(new_table row) $(index_of row)" "INSERT INTO b SELECT * FROM src200k;")
+    report "index bulk 200,000" row "$ms" 200000
+    echo "== index: 1,000 rows for each INSERT statement, ${SECONDS_PER_PGBENCH} s, all dimension values exist"
+    for kind in plain cache; do
+        PGOPTIONS="--star_am.insert_mode=cache" $PSQL -c "$(new_table $kind) $(index_of $kind)" -c "INSERT INTO b SELECT * FROM src200k"
+        pgbench_case "index batch of 1,000" $kind 1 1000 /tmp/batch.pgbench
+    done
+    echo "== index: one row for each INSERT statement, ${SECONDS_PER_PGBENCH} s, all dimension values exist"
+    for kind in plain cache; do
+        PGOPTIONS="--star_am.insert_mode=cache" $PSQL -c "$(new_table $kind) $(index_of $kind)" -c "INSERT INTO b SELECT * FROM src200k"
+        pgbench_case "index single row" $kind 1 1 /tmp/single.pgbench
+    done
+}
+
+parts=${*:-setup bulk copy repeat single batch distinct index}
 for part in $parts; do
     "part_$part"
 done
